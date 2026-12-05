@@ -12,7 +12,6 @@ import {
   Trophy,
   Users,
 } from 'lucide-react';
-import { io, type Socket } from 'socket.io-client';
 import type {
   AiDifficulty,
   GameConfig,
@@ -20,6 +19,8 @@ import type {
   RoomStatePublic,
 } from '@shared/types';
 import type { Translation } from '../i18n';
+import { P2PRoomClient, type RoomTransport } from '../p2pRoomClient';
+import { SocketRoomClient } from '../socketRoomClient';
 import { sfx } from '../sound';
 import { GuessBoard } from './GuessBoard';
 import { NumericKeypad } from './NumericKeypad';
@@ -37,8 +38,10 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
   t,
   initialRoomCode = '',
 }) => {
-  const socketRef = useRef<Socket | null>(null);
+  const transportRef = useRef<RoomTransport | null>(null);
+  const [transportMode, setTransportMode] = useState<'socket' | 'p2p' | null>(null);
   const [connected, setConnected] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [roomState, setRoomState] = useState<RoomStatePublic | null>(null);
 
   const [playerName, setPlayerName] = useState(() => {
@@ -57,36 +60,9 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
   const [boardFilter, setBoardFilter] = useState<'mine' | 'all'>('mine');
 
   useEffect(() => {
-    const socket = io({ transports: ['websocket', 'polling'] });
-    socketRef.current = socket;
+    let disposed = false;
 
-    socket.on('connect', () => {
-      setConnected(true);
-      // Try auto-reconnect from sessionStorage
-      try {
-        const raw = sessionStorage.getItem(SESSION_KEY);
-        if (raw) {
-          const saved = JSON.parse(raw) as { code: string; token: string; playerName: string };
-          if (saved.code && saved.token) {
-            socket.emit(
-              'room:join',
-              { code: saved.code, playerName: saved.playerName, token: saved.token },
-              (res: { ok: boolean }) => {
-                if (!res.ok) {
-                  sessionStorage.removeItem(SESSION_KEY);
-                }
-              }
-            );
-          }
-        }
-      } catch {
-        // ignore
-      }
-    });
-
-    socket.on('disconnect', () => setConnected(false));
-
-    socket.on('room:state', (state: RoomStatePublic) => {
+    const handleIncomingState = (state: RoomStatePublic) => {
       setRoomState((prev) => {
         if (prev && state.guesses.length > prev.guesses.length) {
           const last = state.guesses[state.guesses.length - 1];
@@ -98,14 +74,73 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
         }
         return state;
       });
-    });
+    };
+
+    async function initTransport() {
+      const configuredUrl = import.meta.env.VITE_SERVER_URL as string | undefined;
+      let useSocket = Boolean(configuredUrl);
+
+      if (!useSocket) {
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 1100);
+          const res = await fetch('/api/health', { signal: ctrl.signal });
+          clearTimeout(timer);
+          if (res.ok) {
+            const data = (await res.json()) as { app?: string };
+            if (data?.app === 'VacheToro') useSocket = true;
+          }
+        } catch {
+          useSocket = false;
+        }
+      }
+
+      if (disposed) return;
+
+      if (useSocket) {
+        setTransportMode('socket');
+        const client = new SocketRoomClient(
+          configuredUrl,
+          handleIncomingState,
+          setConnected,
+          () => {
+            try {
+              const raw = sessionStorage.getItem(SESSION_KEY);
+              if (raw) {
+                const saved = JSON.parse(raw) as {
+                  code: string;
+                  token: string;
+                  playerName: string;
+                };
+                if (saved.code && saved.token) {
+                  void client
+                    .joinRoom(saved.code, saved.playerName, saved.token)
+                    .then((res) => {
+                      if (!res.ok) sessionStorage.removeItem(SESSION_KEY);
+                    });
+                }
+              }
+            } catch {
+              // ignore
+            }
+          }
+        );
+        transportRef.current = client;
+      } else {
+        setTransportMode('p2p');
+        transportRef.current = new P2PRoomClient(handleIncomingState, setConnected);
+      }
+    }
+
+    void initTransport();
 
     return () => {
-      socket.disconnect();
+      disposed = true;
+      transportRef.current?.destroy();
+      transportRef.current = null;
     };
   }, []);
 
-  // Keep valid FFA target selected
   useEffect(() => {
     if (!roomState || roomState.style !== 'ffa') return;
     const opps = roomState.players.filter(
@@ -131,55 +166,53 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
     return map[err] ?? err.replace(/_/g, ' ');
   };
 
-  const handleCreate = () => {
-    const socket = socketRef.current;
-    if (!socket) return;
+  const handleCreate = async () => {
+    const tr = transportRef.current;
+    if (!tr || busy) return;
     setErrorMsg(null);
+    setBusy(true);
     const name = playerName.trim() || 'Player 1';
-    socket.emit(
-      'room:create',
-      { playerName: name },
-      (res: { ok: true; code: string; token: string } | { ok: false; error: string }) => {
-        if (!res.ok) {
-          setErrorMsg(translateErr(res.error));
-          return;
-        }
-        sessionStorage.setItem(
-          SESSION_KEY,
-          JSON.stringify({ code: res.code, token: res.token, playerName: name })
-        );
-      }
-    );
+    const res = await tr.createRoom(name);
+    setBusy(false);
+    if (!res.ok) {
+      setErrorMsg(translateErr(res.error));
+      return;
+    }
+    if (res.code && res.token) {
+      sessionStorage.setItem(
+        SESSION_KEY,
+        JSON.stringify({ code: res.code, token: res.token, playerName: name })
+      );
+    }
   };
 
-  const handleJoin = () => {
-    const socket = socketRef.current;
-    if (!socket) return;
+  const handleJoin = async () => {
+    const tr = transportRef.current;
+    if (!tr || busy) return;
     setErrorMsg(null);
     const code = joinCode.trim().toUpperCase();
     if (!code) {
       setErrorMsg(t.game.errors.room_not_found);
       return;
     }
+    setBusy(true);
     const name = playerName.trim() || 'Player';
-    socket.emit(
-      'room:join',
-      { code, playerName: name },
-      (res: { ok: true; code: string; token: string } | { ok: false; error: string }) => {
-        if (!res.ok) {
-          setErrorMsg(translateErr(res.error));
-          return;
-        }
-        sessionStorage.setItem(
-          SESSION_KEY,
-          JSON.stringify({ code: res.code, token: res.token, playerName: name })
-        );
-      }
-    );
+    const res = await tr.joinRoom(code, name);
+    setBusy(false);
+    if (!res.ok) {
+      setErrorMsg(translateErr(res.error));
+      return;
+    }
+    if (res.code && res.token) {
+      sessionStorage.setItem(
+        SESSION_KEY,
+        JSON.stringify({ code: res.code, token: res.token, playerName: name })
+      );
+    }
   };
 
   const handleLeave = () => {
-    socketRef.current?.emit('room:leave');
+    transportRef.current?.leaveRoom();
     sessionStorage.removeItem(SESSION_KEY);
     setRoomState(null);
     setInputCode('');
@@ -197,7 +230,6 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
     }
   };
 
-  // Entry Screen (Create / Join)
   if (!roomState) {
     return (
       <div className="max-w-lg mx-auto animate-pop-in">
@@ -212,12 +244,19 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
                 <p className="text-xs text-slate-400">{t.modes.onlineDesc}</p>
               </div>
             </div>
-            <span
-              className={`w-2.5 h-2.5 rounded-full ${
-                connected ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-rose-500'
-              }`}
-              title={connected ? 'Connected' : 'Connecting...'}
-            />
+            <div className="flex items-center gap-2">
+              {transportMode && (
+                <span className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-slate-300 font-semibold">
+                  {transportMode === 'p2p' ? 'P2P' : 'Server'}
+                </span>
+              )}
+              <span
+                className={`w-2.5 h-2.5 rounded-full ${
+                  connected ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-amber-400 animate-pulse'
+                }`}
+                title={connected ? 'Ready' : 'Initializing...'}
+              />
+            </div>
           </div>
 
           <div>
@@ -242,11 +281,11 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
 
           <button
             type="button"
-            disabled={!connected}
-            onClick={handleCreate}
+            disabled={!connected || busy}
+            onClick={() => void handleCreate()}
             className="w-full h-12 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-500 text-slate-950 font-bold text-base hover:brightness-110 transition disabled:opacity-50"
           >
-            {t.mp.createRoom}
+            {busy ? '...' : t.mp.createRoom}
           </button>
 
           <div className="relative flex items-center py-1">
@@ -266,8 +305,8 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
             />
             <button
               type="button"
-              disabled={!connected}
-              onClick={handleJoin}
+              disabled={!connected || busy}
+              onClick={() => void handleJoin()}
               className="px-5 h-11 rounded-xl bg-sky-500 text-slate-950 font-bold text-sm hover:brightness-110 transition disabled:opacity-50"
             >
               {t.mp.joinRoom}
@@ -281,7 +320,6 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
   const me = roomState.players.find((p) => p.id === roomState.myPlayerId);
   const isHost = me?.isHost ?? false;
 
-  // Lobby Phase
   if (roomState.phase === 'lobby') {
     const styles: { id: MultiplayerStyle; label: string; desc: string }[] = [
       { id: 'ring', label: t.mp.ring, desc: t.mp.ringDesc },
@@ -291,7 +329,6 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
 
     return (
       <div className="max-w-4xl mx-auto space-y-5 animate-pop-in">
-        {/* Room Header */}
         <div className="rounded-3xl bg-slate-900/80 border border-slate-800 p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="px-3.5 py-2 rounded-2xl bg-emerald-500/15 border border-emerald-400/40">
@@ -304,7 +341,7 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
             </div>
             <button
               type="button"
-              onClick={copyInvite}
+              onClick={() => void copyInvite()}
               className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 hover:border-sky-400/50 flex items-center gap-1.5 transition"
             >
               {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
@@ -323,14 +360,11 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Players Card */}
           <div className="lg:col-span-5 rounded-3xl bg-slate-900/80 border border-slate-800 p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="font-bold text-white flex items-center gap-2">
-                <Users className="w-4 h-4 text-sky-400" />
-                {t.mp.lobbyPlayers} ({roomState.players.length}/8)
-              </h3>
-            </div>
+            <h3 className="font-bold text-white flex items-center gap-2">
+              <Users className="w-4 h-4 text-sky-400" />
+              {t.mp.lobbyPlayers} ({roomState.players.length}/8)
+            </h3>
 
             <div className="space-y-2">
               {roomState.players.map((p) => (
@@ -355,9 +389,7 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
                     {isHost && p.id !== roomState.myPlayerId && (
                       <button
                         type="button"
-                        onClick={() =>
-                          socketRef.current?.emit('room:remove_player', { targetPlayerId: p.id })
-                        }
+                        onClick={() => void transportRef.current?.removePlayer(p.id)}
                         className="text-slate-500 hover:text-rose-400"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -376,7 +408,7 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
                     <button
                       key={diff}
                       type="button"
-                      onClick={() => socketRef.current?.emit('room:add_bot', { difficulty: diff })}
+                      onClick={() => void transportRef.current?.addBot(diff)}
                       className="py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-[11px] font-bold text-slate-200 hover:border-emerald-400/60 capitalize"
                     >
                       +{diff}
@@ -387,7 +419,6 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
             )}
           </div>
 
-          {/* Settings Card */}
           <div className="lg:col-span-7 rounded-3xl bg-slate-900/80 border border-slate-800 p-5 space-y-5">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               {styles.map((s) => (
@@ -395,9 +426,7 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
                   key={s.id}
                   type="button"
                   disabled={!isHost}
-                  onClick={() =>
-                    socketRef.current?.emit('room:update_settings', { style: s.id })
-                  }
+                  onClick={() => void transportRef.current?.updateSettings({ style: s.id })}
                   className={`text-left p-2.5 rounded-xl border transition ${
                     roomState.style === s.id
                       ? 'bg-sky-500/15 border-sky-400/70 text-white'
@@ -414,9 +443,7 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
               <button
                 type="button"
                 disabled={!isHost}
-                onClick={() =>
-                  socketRef.current?.emit('room:update_settings', { simultaneous: false })
-                }
+                onClick={() => void transportRef.current?.updateSettings({ simultaneous: false })}
                 className={`py-2 px-3 rounded-xl border text-xs font-bold transition ${
                   !roomState.simultaneous
                     ? 'bg-emerald-500/15 border-emerald-400/70 text-emerald-300'
@@ -428,9 +455,7 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
               <button
                 type="button"
                 disabled={!isHost}
-                onClick={() =>
-                  socketRef.current?.emit('room:update_settings', { simultaneous: true })
-                }
+                onClick={() => void transportRef.current?.updateSettings({ simultaneous: true })}
                 className={`py-2 px-3 rounded-xl border text-xs font-bold transition ${
                   roomState.simultaneous
                     ? 'bg-emerald-500/15 border-emerald-400/70 text-emerald-300'
@@ -445,21 +470,19 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
               config={roomState.config}
               disabled={!isHost}
               onChange={(next: GameConfig) =>
-                socketRef.current?.emit('room:update_settings', { config: next })
+                void transportRef.current?.updateSettings({ config: next })
               }
               t={t}
             />
 
-            {errorMsg && (
-              <div className="text-xs text-rose-400 text-center">{errorMsg}</div>
-            )}
+            {errorMsg && <div className="text-xs text-rose-400 text-center">{errorMsg}</div>}
 
             {isHost ? (
               <button
                 type="button"
                 onClick={() => {
                   setErrorMsg(null);
-                  socketRef.current?.emit('room:start', (res: { ok: boolean; error?: string }) => {
+                  void transportRef.current?.startGame().then((res) => {
                     if (!res.ok) {
                       setErrorMsg(
                         res.error === 'need_more_players'
@@ -484,7 +507,6 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
     );
   }
 
-  // Secret Setup Phase
   if (roomState.phase === 'setup_secrets') {
     return (
       <div className="max-w-lg mx-auto animate-pop-in space-y-4">
@@ -500,14 +522,10 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
                 value={inputCode}
                 onChange={setInputCode}
                 onSubmit={(secret) => {
-                  socketRef.current?.emit(
-                    'room:set_secret',
-                    { secret },
-                    (res: { ok: boolean; error?: string }) => {
-                      if (res.ok) setInputCode('');
-                      else setErrorMsg(translateErr(res.error));
-                    }
-                  );
+                  void transportRef.current?.setSecret(secret).then((res) => {
+                    if (res.ok) setInputCode('');
+                    else setErrorMsg(translateErr(res.error));
+                  });
                 }}
                 submitLabel={t.game.confirmSecret}
                 showRandomButton
@@ -543,7 +561,6 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
     );
   }
 
-  // Playing & Finished Phases
   const isMyTurn =
     roomState.phase === 'playing' &&
     !me?.eliminated &&
@@ -564,7 +581,6 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
 
   return (
     <div className="max-w-5xl mx-auto space-y-4 animate-pop-in">
-      {/* Status Strip */}
       <div className="rounded-2xl bg-slate-900/80 border border-slate-800 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 flex-wrap">
           <span className="font-mono-digits text-xs font-bold px-2.5 py-1 rounded-lg bg-slate-800 text-emerald-300">
@@ -600,7 +616,6 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
         </button>
       </div>
 
-      {/* Finished Banner */}
       {roomState.phase === 'finished' && (
         <div className="rounded-3xl bg-slate-900/90 border border-emerald-400/50 p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -621,7 +636,7 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
             {isHost && (
               <button
                 type="button"
-                onClick={() => socketRef.current?.emit('room:rematch')}
+                onClick={() => void transportRef.current?.rematch()}
                 className="px-4 py-2.5 rounded-xl bg-white text-slate-950 font-bold text-sm flex items-center gap-1.5"
               >
                 <RotateCcw className="w-4 h-4" />
@@ -655,7 +670,6 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
         </div>
       )}
 
-      {/* FFA Target Selector */}
       {roomState.style === 'ffa' && roomState.phase === 'playing' && !me?.eliminated && (
         <div className="flex items-center gap-2 flex-wrap px-1">
           <Target className="w-4 h-4 text-rose-400" />
@@ -679,9 +693,7 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
         </div>
       )}
 
-      {/* Main Layout */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-        {/* Keypad + Scratchpad */}
         <div className="lg:col-span-5 space-y-3 rounded-3xl bg-slate-900/75 border border-slate-800 p-4">
           <NumericKeypad
             config={roomState.config}
@@ -690,14 +702,12 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
             disabled={!isMyTurn}
             onSubmit={(guess) => {
               setErrorMsg(null);
-              socketRef.current?.emit(
-                'room:guess',
-                { guess, targetId: roomState.style === 'ffa' ? ffaTargetId : undefined },
-                (res: { ok: boolean; error?: string }) => {
+              void transportRef.current
+                ?.submitGuess(guess, roomState.style === 'ffa' ? ffaTargetId : undefined)
+                .then((res) => {
                   if (res.ok) setInputCode('');
                   else setErrorMsg(translateErr(res.error));
-                }
-              );
+                });
             }}
             submitLabel={t.game.submit}
             externalError={errorMsg}
@@ -706,7 +716,6 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
           <Scratchpad digitMax={roomState.config.digitMax} t={t} />
         </div>
 
-        {/* Feed & Players */}
         <div className="lg:col-span-7 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex gap-1.5">
@@ -752,7 +761,6 @@ export const OnlineMultiplayerGame: React.FC<OnlineMultiplayerGameProps> = ({
             maxHeightClass="max-h-96"
           />
 
-          {/* Compact Player Status Chips */}
           <div className="flex flex-wrap gap-2 pt-1">
             {roomState.players.map((p) => (
               <div
